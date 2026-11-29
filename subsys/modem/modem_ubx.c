@@ -31,6 +31,7 @@ int modem_ubx_run_script(struct modem_ubx *ubx, struct modem_ubx_script *script)
 {
 	int ret;
 	bool wait_for_rsp = script->match.filter.class != 0;
+	const uint8_t *buf = script->request.buf;
 
 	ret = k_sem_take(&ubx->script_running_sem, script->timeout);
 	if (ret != 0) {
@@ -44,16 +45,28 @@ int modem_ubx_run_script(struct modem_ubx *ubx, struct modem_ubx_script *script)
 	int32_t ms_per_attempt = (uint64_t)k_ticks_to_ms_floor64(script->timeout.ticks) / tries;
 
 	do {
-		k_sem_reset(&ubx->script_sent_sem);
+		k_timepoint_t end = sys_timepoint_calc(K_MSEC(ms_per_attempt));
+		size_t sent = 0;
 
-		ret = modem_pipe_transmit(ubx->pipe,
-					  (const uint8_t *)ubx->script->request.buf,
-					  ubx->script->request.len);
+		do {
+			k_sem_reset(&ubx->script_sent_sem);
+			ret = modem_pipe_transmit(ubx->pipe, buf + sent,
+						  script->request.len - sent);
+			if (ret < 0) {
+				break;
+			}
+			sent += ret;
+		} while ((sent < script->request.len) &&
+			 (k_sem_take(&ubx->script_sent_sem, sys_timepoint_timeout(end)) == 0));
+
+		if ((ret >= 0) && (sent < script->request.len)) {
+			ret = -EAGAIN;
+		}
 
 		if (wait_for_rsp) {
-			ret = k_sem_take(&ubx->script_stopped_sem, K_MSEC(ms_per_attempt));
+			ret = k_sem_take(&ubx->script_stopped_sem, sys_timepoint_timeout(end));
 		} else if (ret > 0) {
-			ret = k_sem_take(&ubx->script_sent_sem, K_MSEC(ms_per_attempt));
+			ret = k_sem_take(&ubx->script_sent_sem, sys_timepoint_timeout(end));
 		}
 		tries--;
 	} while ((tries > 0) && (ret < 0));
